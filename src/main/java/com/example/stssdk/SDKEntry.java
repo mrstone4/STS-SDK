@@ -2,53 +2,81 @@ package com.example.stssdk;
 
 import basemod.BaseMod;
 import basemod.interfaces.PostInitializeSubscriber;
-import com.example.stssdk.server.SDKServer;
-
+import basemod.interfaces.PostUpdateSubscriber;
+import basemod.interfaces.RenderSubscriber;
+import com.badlogic.gdx.graphics.g2d.SpriteBatch;
 import com.evacipated.cardcrawl.modthespire.lib.SpireInitializer;
+import com.example.stssdk.core.MainThreadDispatcher;
+import com.example.stssdk.core.OverlayRenderer;
+import com.example.stssdk.server.SDKServer;
+import fi.iki.elonen.NanoHTTPD;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 
 /**
- * STS-SDK 入口类，负责在游戏启动后初始化并启动HTTP服务器
- * 使用@SpireInitializer注解使ModTheSpire能够识别并初始化该类
+ * STS-SDK 入口类：
+ * 1. 游戏初始化后以守护线程模式启动本地 HTTP API 服务器；
+ * 2. 通过 PostUpdateSubscriber 在游戏主线程安全消费外部请求；
+ * 3. 通过 RenderSubscriber 渲染可选的 AI 决策悬浮 HUD。
  */
 @SpireInitializer
-public class SDKEntry implements PostInitializeSubscriber {
+public class SDKEntry implements PostInitializeSubscriber, PostUpdateSubscriber, RenderSubscriber {
+    private static final Logger logger = LogManager.getLogger(SDKEntry.class);
+    public static final int DEFAULT_PORT = 9191;
 
-    // SDK服务器实例
     private static SDKServer server;
 
-    /**
-     * ModTheSpire调用的初始化方法
-     * 该方法会在游戏启动时被自动调用
-     */
     public static void initialize() {
         new SDKEntry();
     }
 
-    /**
-     * 构造函数，将当前实例注册为PostInitializeSubscriber
-     * 确保receivePostInitialize方法会在游戏初始化后被调用
-     */
     public SDKEntry() {
         BaseMod.subscribe(this);
     }
 
-    /**
-     * 游戏初始化完成后执行的方法
-     * 在独立线程中启动SDK服务器，避免阻塞游戏主线程
-     */
     @Override
     public void receivePostInitialize() {
-        // 创建新线程启动服务器，避免阻塞游戏主线程
-        new Thread(() -> {
+        int port = DEFAULT_PORT;
+        String envPort = System.getProperty("stssdk.port", System.getenv("STSSDK_PORT"));
+        if (envPort != null && !envPort.trim().isEmpty()) {
             try {
-                server = new SDKServer(9191);
-                server.start();
-                System.out.println("[STSSDK] Server started on port 9191");
+                port = Integer.parseInt(envPort.trim());
+            } catch (NumberFormatException ignored) {
+                logger.warn("[STSSDK] Invalid port config '{}', falling back to {}", envPort, DEFAULT_PORT);
+            }
+        }
+
+        final int listenPort = port;
+        Thread starter = new Thread(() -> {
+            try {
+                server = new SDKServer(listenPort);
+                // daemon = true，确保关闭游戏时 HTTP 监听线程不会阻塞 JVM 退出
+                server.start(NanoHTTPD.SOCKET_READ_TIMEOUT, true);
+                Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+                    if (server != null) {
+                        server.stop();
+                    }
+                }, "STSSDK-Shutdown-Hook"));
+                logger.info("[STSSDK] Server started on http://127.0.0.1:{}", listenPort);
+                System.out.println("[STSSDK] Server started on port " + listenPort);
             } catch (IOException e) {
+                logger.error("[STSSDK] Failed to start server on port {}", listenPort, e);
                 e.printStackTrace();
             }
-        }, "STSSDK-Server-Thread").start();
+        }, "STSSDK-Server-Starter");
+        starter.setDaemon(true);
+        starter.start();
+    }
+
+    @Override
+    public void receivePostUpdate() {
+        MainThreadDispatcher.drainOnMainThread();
+    }
+
+    @Override
+    public void receiveRender(SpriteBatch sb) {
+        OverlayRenderer.render(sb);
     }
 }

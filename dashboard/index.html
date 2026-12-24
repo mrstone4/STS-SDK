@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>STS-SDK · 杀戮尖塔 AI 实时决策看板</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部遥测与控制栏 -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo">⚔</div>
+        <div>
+          <div class="brand-title">STS-SDK · AI 实时决策看板</div>
+          <div class="brand-sub">Sim-to-Real Dual-Layer Telemetry &amp; Control Cockpit</div>
+        </div>
+      </div>
+
+      <div class="status-pills">
+        <span id="conn-pill" class="pill pill-offline"><span class="dot"></span><span id="conn-text">连接中...</span></span>
+        <span id="screen-pill" class="pill pill-screen">SCREEN: -</span>
+        <span id="ready-pill" class="pill pill-ready">READY: -</span>
+        <span id="run-meta-pill" class="pill pill-meta">Act - · F- · T-</span>
+        <span id="seed-pill" class="pill pill-meta mono">SEED: -</span>
+      </div>
+
+      <div class="control-deck">
+        <button id="btn-pause" class="btn btn-amber" title="暂停或恢复 Python AI 自动步进">⏸ 暂停 AI</button>
+        <button id="btn-step" class="btn btn-cyan" title="暂停模式下放行 1 步 AI 决策">⏭ 单步</button>
+        <button id="btn-takeover" class="btn btn-ghost" title="切回人工操控，拦截 AI 下发">✋ 人工接管</button>
+        <label class="toggle-chip" title="同步推送胜率与决策到游戏左上角 HUD">
+          <input type="checkbox" id="chk-overlay" checked />
+          <span>游戏内 HUD</span>
+        </label>
+        <select id="sel-poll" class="select-sm" title="状态刷新频率">
+          <option value="250">250ms</option>
+          <option value="500" selected>500ms</option>
+          <option value="1000">1000ms</option>
+          <option value="0">手动刷新</option>
+        </select>
+        <button id="btn-sim-ai" class="btn btn-violet" title="基于当前真游戏画面模拟生成一次 AI 策略分布，提前预览双层可视化效果">✨ 模拟 AI 决策</button>
+      </div>
+    </header>
+
+    <!-- 主体双栏布局 -->
+    <main class="main-grid">
+      <!-- 左栏：真游戏实时状态与交互舞台 -->
+      <section class="left-col">
+        <!-- 玩家状态条 -->
+        <div class="card vitals-card">
+          <div class="vitals-row">
+            <div class="vital-hero">
+              <div class="vital-label">玩家生命 · <span id="char-name">-</span> <span id="asc-badge" class="tag">A0</span></div>
+              <div class="hp-bar-wrap">
+                <div id="hp-bar-fill" class="hp-bar-fill" style="width: 0%"></div>
+                <span id="hp-text" class="hp-bar-text">-- / --</span>
+              </div>
+            </div>
+
+            <div class="stat-box stat-energy">
+              <div class="stat-label">能量</div>
+              <div id="stat-energy" class="stat-val">- / -</div>
+            </div>
+            <div class="stat-box stat-block">
+              <div class="stat-label">格挡</div>
+              <div id="stat-block" class="stat-val">0</div>
+            </div>
+            <div class="stat-box stat-gold">
+              <div class="stat-label">金币</div>
+              <div id="stat-gold" class="stat-val">0</div>
+            </div>
+            <div class="stat-box stat-piles">
+              <div class="stat-label">抽 / 弃 / 耗</div>
+              <div id="stat-piles" class="stat-val mono">0 / 0 / 0</div>
+            </div>
+          </div>
+
+          <div class="sub-strips">
+            <div class="strip-group">
+              <span class="strip-title">BUFF / DEBUFF</span>
+              <div id="player-powers" class="chip-list"><span class="muted">无</span></div>
+            </div>
+            <div class="strip-group">
+              <span class="strip-title">药水</span>
+              <div id="potions-strip" class="chip-list"><span class="muted">无</span></div>
+            </div>
+            <div class="strip-group">
+              <span class="strip-title">遗物</span>
+              <div id="relics-strip" class="chip-list"><span class="muted">无</span></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 动态主舞台：随 screen_type 自动切换（战斗/地图/商店/奖励/事件/篝火/主菜单） -->
+        <div class="card stage-card">
+          <div class="card-header">
+            <div>
+              <h2 id="stage-title">实时对局舞台</h2>
+              <span id="stage-subtitle" class="muted">等待连接 STS-SDK (127.0.0.1:9191)</span>
+            </div>
+            <div id="stage-actions" class="header-actions"></div>
+          </div>
+          <div id="stage-body" class="stage-body">
+            <div class="empty-state">请启动带 STS-SDK (S2R) 的《杀戮尖塔》，看板将自动同步实时画面。</div>
+          </div>
+        </div>
+
+        <!-- 牌堆与完整大地图切换抽屉 -->
+        <div class="card tabs-card">
+          <div class="tabs-header">
+            <button class="tab-btn active" data-tab="map">🗺 大地图拓扑</button>
+            <button class="tab-btn" data-tab="deck">🃏 主牌组 (<span id="cnt-master">0</span>)</button>
+            <button class="tab-btn" data-tab="draw">📥 抽牌堆 (<span id="cnt-draw">0</span>)</button>
+            <button class="tab-btn" data-tab="discard">📤 弃牌堆 (<span id="cnt-discard">0</span>)</button>
+            <button class="tab-btn" data-tab="exhaust">🔥 消耗堆 (<span id="cnt-exhaust">0</span>)</button>
+            <button class="tab-btn" data-tab="raw">{} 原始 JSON</button>
+          </div>
+          <div id="tab-content" class="tab-content"></div>
+        </div>
+      </section>
+
+      <!-- 右栏：AI 决策大脑 & Sim-to-Real 诊断面板 -->
+      <section class="right-col">
+        <!-- 胜率预测与 Value 曲线 -->
+        <div class="card brain-card">
+          <div class="card-header">
+            <div>
+              <h2>🧠 AI 局面评估（WinProb / Value）</h2>
+              <span id="ai-mode-sub" class="muted">模式：STANDBY · 等待 Python Agent 推送或点击「模拟 AI 决策」</span>
+            </div>
+            <button id="btn-reset-ai" class="btn btn-xs btn-ghost" title="清空曲线与决策记录">清空记录</button>
+          </div>
+
+          <div class="value-kpi-row">
+            <div class="kpi-main">
+              <div class="kpi-label">预测胜率</div>
+              <div class="kpi-value-wrap">
+                <span id="kpi-winprob" class="kpi-big">--.-%</span>
+                <span id="kpi-delta" class="kpi-delta"></span>
+              </div>
+            </div>
+            <div class="kpi-side">
+              <div class="kpi-mini"><span class="muted">Value</span><strong id="kpi-value" class="mono">--</strong></div>
+              <div class="kpi-mini"><span class="muted">步数</span><strong id="kpi-steps" class="mono">0</strong></div>
+              <div class="kpi-mini"><span class="muted">动作延迟</span><strong id="kpi-speed" class="mono">350ms</strong></div>
+            </div>
+          </div>
+
+          <div class="chart-box">
+            <svg id="value-chart" viewBox="0 0 460 135" preserveAspectRatio="none"></svg>
+          </div>
+
+          <div class="speed-slider-row">
+            <span class="muted">AI 出牌节奏延迟</span>
+            <input type="range" id="rng-speed" min="0" max="2000" step="50" value="350" />
+            <span id="lbl-speed" class="mono">350 ms</span>
+          </div>
+        </div>
+
+        <!-- Top-K 候选动作策略分布 -->
+        <div class="card policy-card">
+          <div class="card-header">
+            <div>
+              <h2>📊 Top-K 动作策略分布</h2>
+              <span id="chosen-action-sub" class="muted">当前决策：-</span>
+            </div>
+            <span class="tag tag-violet">POST /api/ai_decision</span>
+          </div>
+          <div id="policy-bars" class="policy-bars">
+            <div class="empty-state compact">暂无策略分布数据。点击顶部「✨ 模拟 AI 决策」可立即体验，或后续由 Python 模型通过 <code>POST /api/ai_decision</code> 推送。</div>
+          </div>
+        </div>
+
+        <!-- Sim-to-Real 对齐监控 -->
+        <div class="card s2r-card">
+          <div class="card-header">
+            <div>
+              <h2>🛰 Sim-to-Real 对齐监控</h2>
+              <span class="muted">观测完整性与合法动作掩码检查</span>
+            </div>
+            <span id="s2r-badge" class="tag tag-ok">HEALTHY</span>
+          </div>
+          <div class="s2r-grid">
+            <div class="s2r-item"><span class="muted">state_seq</span><strong id="s2r-seq" class="mono">-</strong></div>
+            <div class="s2r-item"><span class="muted">frame</span><strong id="s2r-frame" class="mono">-</strong></div>
+            <div class="s2r-item"><span class="muted">可打手牌</span><strong id="s2r-playable" class="mono">-</strong></div>
+            <div class="s2r-item"><span class="muted">存活目标</span><strong id="s2r-targets" class="mono">-</strong></div>
+          </div>
+          <div class="s2r-cmds-row">
+            <span class="strip-title">AVAILABLE COMMANDS</span>
+            <div id="s2r-cmds" class="chip-list"></div>
+          </div>
+          <div id="s2r-warnings" class="s2r-warnings"></div>
+        </div>
+
+        <!-- 实时决策时间线 -->
+        <div class="card timeline-card">
+          <div class="card-header">
+            <h2>📜 实时操作与决策日志</h2>
+            <span id="timeline-count" class="muted">0 条</span>
+          </div>
+          <div id="timeline-list" class="timeline-list">
+            <div class="empty-state compact">尚无操作记录</div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Toast 通知 -->
+  <div id="toast" class="toast"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,14 +1,14 @@
 {
   "modid": "SDK_Demo",
-  "name": "SDK_Demo（xiaoshayu）",
+  "name": "STS-SDK (S2R)",
   "author_list": [
     "小鲨鱼"
   ],
-  "description": "Provides a local HTTP API for controlling the game.",
+  "description": "Local HTTP API & Sim-to-Real bridge for controlling Slay the Spire and rendering AI visualization overlay.",
   "dependencies": [
     "basemod"
   ],
-  "version": "0.0.1",
+  "version": "0.1.0",
   "sts_version": "12-18-2022",
   "update_json": "",
   "jar_file": "stsmymod.jar"

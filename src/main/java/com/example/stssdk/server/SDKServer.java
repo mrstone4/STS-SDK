@@ -1,267 +1,260 @@
 package com.example.stssdk.server;
 
-
 import com.example.stssdk.core.CommandExecutor;
-import fi.iki.elonen.NanoHTTPD;
+import com.example.stssdk.core.MainThreadDispatcher;
+import com.example.stssdk.core.Serializer;
+import com.example.stssdk.core.StateReader;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
-import com.google.gson.JsonArray;
-import com.megacrit.cardcrawl.dungeons.AbstractDungeon;
+import com.google.gson.JsonSyntaxException;
 import com.megacrit.cardcrawl.characters.AbstractPlayer;
-import com.example.stssdk.core.Serializer;
-
+import com.megacrit.cardcrawl.dungeons.AbstractDungeon;
+import com.megacrit.cardcrawl.rooms.AbstractRoom;
+import com.megacrit.cardcrawl.ui.panels.EnergyPanel;
+import fi.iki.elonen.NanoHTTPD;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 
 /**
- * STS-SDK HTTP服务器实现
- * 基于NanoHTTPD轻量级HTTP服务器库，提供游戏数据API接口
+ * STS-SDK 本地 HTTP API 服务器（基于 NanoHTTPD，仅绑定 127.0.0.1）。
+ * 特性：
+ * - 所有游戏读写均经由 MainThreadDispatcher 同步到游戏主线程；
+ * - 全接口返回 UTF-8 JSON 并带本地 CORS 头，方便外部 Web 看板直接读取；
+ * - /ping 与 /api/state 在主菜单与局内均可正常访问。
  */
 public class SDKServer extends NanoHTTPD {
+    private static final Logger logger = LogManager.getLogger(SDKServer.class);
+    private static final String MIME_JSON_UTF8 = "application/json; charset=utf-8";
+    private static final long READ_TIMEOUT_MS = 5000L;
 
-    // 命令执行器，负责处理POST请求中的游戏操作命令
     private final CommandExecutor executor = new CommandExecutor();
 
-    /**
-     * 构造函数，创建并初始化HTTP服务器
-     * @param port 服务器监听端口
-     * @throws IOException 服务器启动失败时抛出异常
-     */
     public SDKServer(int port) throws IOException {
         super("127.0.0.1", port);
     }
 
-    /**
-     * 处理HTTP请求的核心方法
-     * 根据请求方法(GET/POST)和URI路径分发到不同的处理逻辑
-     * @param session HTTP会话对象，包含请求信息
-     * @return HTTP响应对象
-     */
     @Override
     public Response serve(IHTTPSession session) {
         try {
             String uri = session.getUri();
             Method method = session.getMethod();
 
-            // 处理POST请求 - 用于执行游戏操作命令
+            // 支持浏览器看板跨域预检请求
+            if (Method.OPTIONS.equals(method)) {
+                return jsonResponse(Response.Status.OK, new JsonObject());
+            }
+
+            // POST 路由：命令执行 / 阻塞步进 / Overlay 推送
             if (Method.POST.equals(method)) {
-                // 仅支持 application/json 的 POST
-                Map<String, String> body = new HashMap<>();
-                session.parseBody(body);
-                String postData = body.getOrDefault("postData", "{}");
+                JsonObject req;
+                try {
+                    req = parseJsonBody(session);
+                } catch (JsonSyntaxException | IllegalStateException e) {
+                    return jsonResponse(Response.Status.BAD_REQUEST, errorJson("INVALID_JSON", "Invalid JSON body: " + e.getMessage()));
+                }
 
-
-                JsonObject req = JsonParser.parseString(postData).getAsJsonObject();
-                JsonObject res = executor.execute(req);
-                return newFixedLengthResponse(Response.Status.OK, "application/json", res.toString());
+                if ("/api/overlay".equals(uri)) {
+                    return jsonResponse(Response.Status.OK, executor.handleOverlay(req));
+                }
+                if ("/api/step".equals(uri)) {
+                    if (!req.has("wait_ready")) {
+                        req.addProperty("wait_ready", true);
+                    }
+                    return jsonResponse(Response.Status.OK, executor.execute(req));
+                }
+                if ("/".equals(uri) || "/api/command".equals(uri) || "/api/action".equals(uri)) {
+                    return jsonResponse(Response.Status.OK, executor.execute(req));
+                }
+                return jsonResponse(Response.Status.NOT_FOUND, errorJson("NOT_FOUND", "Unknown POST endpoint: " + uri));
             }
 
-
-            // 处理GET请求 - 用于查看游戏元素数据   
+            // GET 路由
             if (Method.GET.equals(method)) {
-
-                AbstractPlayer p = AbstractDungeon.player;
-                // 检查是否有玩家(游戏是否已开始)
-                if (p == null) {
-                    JsonObject error = new JsonObject();
-                    error.addProperty("error", "player is null");
-                    return newFixedLengthResponse(Response.Status.OK, "application/json", error.toString());
+                // /ping 放在 player 校验之前，确保主菜单未开局也能探测服务存活
+                if ("/ping".equals(uri)) {
+                    JsonObject ping = MainThreadDispatcher.callSync(() -> {
+                        JsonObject ok = new JsonObject();
+                        ok.addProperty("status", "ok");
+                        ok.addProperty("in_game", StateReader.isInGame());
+                        ok.addProperty("ready_for_command", StateReader.isReadyForCommand());
+                        ok.addProperty("screen_type", StateReader.getScreenType());
+                        return ok;
+                    }, READ_TIMEOUT_MS);
+                    return jsonResponse(Response.Status.OK, ping);
                 }
 
-                // 根据URI路径分发到不同的处理方法
-                // 玩家基本信息
-                if ("/api/player".equals(uri)) {
-                    return handleGetPlayer(p);
+                // /api/ready 轻量轮询就绪状态
+                if ("/api/ready".equals(uri)) {
+                    JsonObject ready = MainThreadDispatcher.callSync(() -> {
+                        JsonObject obj = new JsonObject();
+                        obj.addProperty("in_game", StateReader.isInGame());
+                        obj.addProperty("ready_for_command", StateReader.isReadyForCommand());
+                        obj.addProperty("screen_type", StateReader.getScreenType());
+                        obj.addProperty("frame", MainThreadDispatcher.getFrameCount());
+                        return obj;
+                    }, READ_TIMEOUT_MS);
+                    return jsonResponse(Response.Status.OK, ready);
                 }
-                // 手牌信息
-                else if ("/api/hand".equals(uri)) {
-                    return handleGetHand(p);
+
+                // /api/state 在主菜单与局内都返回统一完整状态快照
+                if ("/api/state".equals(uri)) {
+                    JsonObject state = MainThreadDispatcher.callSync(StateReader::buildFullState, READ_TIMEOUT_MS);
+                    return jsonResponse(Response.Status.OK, state);
                 }
-                // 抽牌堆信息
-                else if ("/api/drawpile".equals(uri)) {
-                    return handleGetDrawPile(p);
+
+                // 以下子资源端点需要在局内
+                JsonObject res = MainThreadDispatcher.callSync(() -> handleInGameGet(uri), READ_TIMEOUT_MS);
+                if (res == null) {
+                    return jsonResponse(Response.Status.NOT_FOUND, errorJson("NOT_FOUND", "Unknown GET endpoint: " + uri));
                 }
-                // 弃牌堆信息
-                else if ("/api/discardpile".equals(uri)) {
-                    return handleGetDiscardPile(p);
-                }
-                // 完整牌组信息
-                else if ("/api/deck".equals(uri)) {
-                    return handleGetDeck(p);
-                }
-                // 玩家遗物信息
-                else if ("/api/relics".equals(uri)) {
-                    return handleGetRelics(p);
-                }
-                // 玩家药水信息
-                else if ("/api/potions".equals(uri)) {
-                    return handleGetPotions(p);
-                }
-                // 敌方信息
-                else if ("/api/monsters".equals(uri)) {
-                    return handleGetMonsters();
-                }
-                // 完整游戏状态
-                else if ("/api/state".equals(uri)) {
-                    JsonObject state = executor.execute(createGetStateCommand());
-                    return newFixedLengthResponse(Response.Status.OK, "application/json", state.toString());
-                }
-                // 检测连接状态
-                else if ("/ping".equals(uri)) {
-                    JsonObject ok = new JsonObject();
-                    ok.addProperty("status", "ok");
-                    return newFixedLengthResponse(Response.Status.OK, "application/json", ok.toString());
-                }
+                return jsonResponse(Response.Status.OK, res);
             }
 
-            return newFixedLengthResponse(Response.Status.NOT_FOUND, "text/plain", "Not found");
-
+            return jsonResponse(Response.Status.METHOD_NOT_ALLOWED, errorJson("METHOD_NOT_ALLOWED", "Unsupported method: " + method));
         } catch (Exception e) {
-            e.printStackTrace();
-            return newFixedLengthResponse(Response.Status.INTERNAL_ERROR, "text/plain", e.getMessage());
+            logger.error("[STSSDK] HTTP handler error", e);
+            return jsonResponse(Response.Status.INTERNAL_ERROR,
+                    errorJson("INTERNAL_ERROR", e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()));
         }
     }
 
-    // 辅助方法：创建获取游戏状态的命令
-    private JsonObject createGetStateCommand() {
-        JsonObject cmd = new JsonObject();
-        cmd.addProperty("cmd", "get_state");
-        return cmd;
-    }
-
-    /**
-     * 处理获取玩家基本信息的请求
-     * @param p 玩家对象
-     * @return 包含玩家信息的HTTP响应
-     */
-    private Response handleGetPlayer(AbstractPlayer p) {
-        JsonObject playerInfo = new JsonObject();
-        playerInfo.addProperty("hp", p.currentHealth);
-        playerInfo.addProperty("maxHp", p.maxHealth);
-        try {
-            playerInfo.addProperty("energy", p.energy.energy);
-        } catch (Exception ex) {
-            playerInfo.addProperty("energy", -1);
+    private JsonObject handleInGameGet(String uri) {
+        AbstractPlayer p = AbstractDungeon.player;
+        if (p == null) {
+            return errorJson("NO_PLAYER", "player is null (not in a run)");
         }
-        playerInfo.addProperty("gold", p.gold);
-        playerInfo.addProperty("currentBlock", p.currentBlock);
-        playerInfo.addProperty("ascensionLevel", AbstractDungeon.ascensionLevel);
-        playerInfo.addProperty("character", p.chosenClass.name());
-        return newFixedLengthResponse(Response.Status.OK, "application/json", playerInfo.toString());
+        boolean inCombat = AbstractDungeon.getCurrRoom() != null
+                && AbstractDungeon.getCurrRoom().phase == AbstractRoom.RoomPhase.COMBAT;
+
+        switch (uri) {
+            case "/api/player": {
+                JsonObject playerInfo = new JsonObject();
+                playerInfo.addProperty("hp", p.currentHealth);
+                playerInfo.addProperty("maxHp", p.maxHealth);
+                playerInfo.addProperty("max_hp", p.maxHealth);
+                playerInfo.addProperty("energy", EnergyPanel.totalCount);
+                playerInfo.addProperty("max_energy", p.energy != null ? p.energy.energyMaster : 0);
+                playerInfo.addProperty("gold", p.gold);
+                playerInfo.addProperty("currentBlock", p.currentBlock);
+                playerInfo.addProperty("block", p.currentBlock);
+                playerInfo.addProperty("ascensionLevel", AbstractDungeon.ascensionLevel);
+                playerInfo.addProperty("character", p.chosenClass != null ? p.chosenClass.name() : "UNKNOWN");
+                playerInfo.add("powers", Serializer.powersToJson(p.powers));
+                return playerInfo;
+            }
+            case "/api/hand": {
+                JsonObject result = new JsonObject();
+                JsonArray handCards = Serializer.cardsToJson(p.hand.group, inCombat);
+                result.add("cards", handCards);
+                result.addProperty("count", p.hand.size());
+                return result;
+            }
+            case "/api/drawpile": {
+                JsonObject result = new JsonObject();
+                result.add("cards", Serializer.cardsToJson(p.drawPile.group, false));
+                result.addProperty("count", p.drawPile.size());
+                return result;
+            }
+            case "/api/discardpile": {
+                JsonObject result = new JsonObject();
+                result.add("cards", Serializer.cardsToJson(p.discardPile.group, false));
+                result.addProperty("count", p.discardPile.size());
+                return result;
+            }
+            case "/api/exhaustpile": {
+                JsonObject result = new JsonObject();
+                result.add("cards", Serializer.cardsToJson(p.exhaustPile.group, false));
+                result.addProperty("count", p.exhaustPile.size());
+                return result;
+            }
+            case "/api/deck": {
+                JsonObject result = new JsonObject();
+                JsonArray handCards = Serializer.cardsToJson(p.hand.group, inCombat);
+                JsonArray drawPileCards = Serializer.cardsToJson(p.drawPile.group, false);
+                JsonArray discardPileCards = Serializer.cardsToJson(p.discardPile.group, false);
+                JsonArray exhaustPileCards = Serializer.cardsToJson(p.exhaustPile.group, false);
+                JsonArray masterDeckCards = Serializer.cardsToJson(p.masterDeck.group, false);
+
+                JsonArray allCombatCards = new JsonArray();
+                handCards.forEach(allCombatCards::add);
+                drawPileCards.forEach(allCombatCards::add);
+                discardPileCards.forEach(allCombatCards::add);
+                exhaustPileCards.forEach(allCombatCards::add);
+
+                result.add("masterDeck", masterDeckCards);
+                result.add("allCards", allCombatCards);
+                result.add("hand", handCards);
+                result.add("drawPile", drawPileCards);
+                result.add("discardPile", discardPileCards);
+                result.add("exhaustPile", exhaustPileCards);
+                result.addProperty("totalCount", allCombatCards.size());
+                result.addProperty("masterDeckCount", masterDeckCards.size());
+                return result;
+            }
+            case "/api/relics": {
+                JsonObject result = new JsonObject();
+                JsonArray relics = Serializer.relicsToJson(p.relics);
+                result.add("relics", relics);
+                result.addProperty("count", relics.size());
+                return result;
+            }
+            case "/api/potions": {
+                JsonObject result = new JsonObject();
+                JsonArray potions = Serializer.potionsToJson(p.potions);
+                result.add("potions", potions);
+                result.addProperty("count", potions.size());
+                return result;
+            }
+            case "/api/monsters": {
+                JsonObject result = new JsonObject();
+                JsonArray monsters = AbstractDungeon.getCurrRoom() != null
+                        ? Serializer.monstersToJson(AbstractDungeon.getCurrRoom().monsters)
+                        : new JsonArray();
+                result.add("monsters", monsters);
+                result.addProperty("count", monsters.size());
+                return result;
+            }
+            case "/api/map":
+                return Serializer.mapToJson();
+            default:
+                return null;
+        }
     }
 
-    /**
-     * 处理获取手牌信息的请求
-     * @param p 玩家对象
-     * @return 包含手牌信息的HTTP响应
-     */
-    private Response handleGetHand(AbstractPlayer p) {
-        JsonObject result = new JsonObject();
-        JsonArray handCards = Serializer.cardsToJson(p.hand.group);
-        result.add("cards", handCards);
-        result.addProperty("count", p.hand.size());
-        return newFixedLengthResponse(Response.Status.OK, "application/json", result.toString());
+    private JsonObject parseJsonBody(IHTTPSession session) throws IOException, ResponseException {
+        Map<String, String> body = new HashMap<>();
+        session.parseBody(body);
+        String postData = body.get("postData");
+        if (postData == null || postData.trim().isEmpty()) {
+            return new JsonObject();
+        }
+        JsonElement el = JsonParser.parseString(postData);
+        if (!el.isJsonObject()) {
+            throw new JsonSyntaxException("Root JSON element must be an object");
+        }
+        return el.getAsJsonObject();
     }
 
-    /**
-     * 处理获取抽牌堆信息的请求
-     * @param p 玩家对象
-     * @return 包含抽牌堆信息的HTTP响应
-     */
-    private Response handleGetDrawPile(AbstractPlayer p) {
-        JsonObject result = new JsonObject();
-        JsonArray drawPileCards = Serializer.cardsToJson(p.drawPile.group);
-        result.add("cards", drawPileCards);
-        result.addProperty("count", p.drawPile.size());
-        return newFixedLengthResponse(Response.Status.OK, "application/json", result.toString());
+    private Response jsonResponse(Response.Status status, JsonObject body) {
+        Response response = newFixedLengthResponse(status, MIME_JSON_UTF8, body.toString());
+        response.addHeader("Access-Control-Allow-Origin", "*");
+        response.addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+        response.addHeader("Access-Control-Allow-Headers", "Content-Type");
+        return response;
     }
 
-    /**
-     * 处理获取弃牌堆信息的请求
-     * @param p 玩家对象
-     * @return 包含弃牌堆信息的HTTP响应
-     */
-    private Response handleGetDiscardPile(AbstractPlayer p) {
-        JsonObject result = new JsonObject();
-        JsonArray discardPileCards = Serializer.cardsToJson(p.discardPile.group);
-        result.add("cards", discardPileCards);
-        result.addProperty("count", p.discardPile.size());
-        return newFixedLengthResponse(Response.Status.OK, "application/json", result.toString());
-    }
-
-    /**
-     * 处理获取完整牌组信息的请求
-     * @param p 玩家对象
-     * @return 包含完整牌组信息的HTTP响应
-     */
-    private Response handleGetDeck(AbstractPlayer p) {
-        JsonObject result = new JsonObject();
-
-        // 合并所有卡牌组
-        JsonArray allCards = new JsonArray();
-
-        JsonArray handCards = Serializer.cardsToJson(p.hand.group);
-        JsonArray drawPileCards = Serializer.cardsToJson(p.drawPile.group);
-        JsonArray discardPileCards = Serializer.cardsToJson(p.discardPile.group);
-
-        // 添加所有卡牌到一个数组
-        handCards.forEach(allCards::add);
-        drawPileCards.forEach(allCards::add);
-        discardPileCards.forEach(allCards::add);
-
-        result.add("allCards", allCards);
-        result.add("hand", handCards);
-        result.add("drawPile", drawPileCards);
-        result.add("discardPile", discardPileCards);
-        result.addProperty("totalCount", allCards.size());
-
-        return newFixedLengthResponse(Response.Status.OK, "application/json", result.toString());
-    }
-    
-    /**
-     * 处理获取玩家遗物信息的请求
-     * @param p 玩家对象
-     * @return 包含遗物信息的HTTP响应
-     */
-    private Response handleGetRelics(AbstractPlayer p) {
-        JsonObject result = new JsonObject();
-        JsonArray relics = Serializer.relicsToJson(p.relics);
-        result.add("relics", relics);
-        result.addProperty("count", relics.size());
-        return newFixedLengthResponse(Response.Status.OK, "application/json", result.toString());
-    }
-    
-    /**
-     * 处理获取玩家药水信息的请求
-     * @param p 玩家对象
-     * @return 包含药水信息的HTTP响应
-     */
-    private Response handleGetPotions(AbstractPlayer p) {
-        JsonObject result = new JsonObject();
-        JsonArray potions = Serializer.potionsToJson(p.potions);
-        result.add("potions", potions);
-        result.addProperty("count", potions.size());
-        return newFixedLengthResponse(Response.Status.OK, "application/json", result.toString());
-    }
-    
-    /**
-     * 处理获取敌方信息的请求
-     * @return 包含敌方信息的HTTP响应
-     */
-    private Response handleGetMonsters() {
-        JsonObject result = new JsonObject();
-        JsonArray monsters = executor.execute(createGetMonstersCommand()).getAsJsonArray("monsters");
-        result.add("monsters", monsters);
-        result.addProperty("count", monsters.size());
-        return newFixedLengthResponse(Response.Status.OK, "application/json", result.toString());
-    }
-    
-    // 辅助方法：创建获取敌方信息的命令
-    private JsonObject createGetMonstersCommand() {
-        JsonObject cmd = new JsonObject();
-        cmd.addProperty("cmd", "get_monsters");
-        return cmd;
+    private static JsonObject errorJson(String code, String message) {
+        JsonObject err = new JsonObject();
+        err.addProperty("ok", false);
+        err.addProperty("status", "error");
+        err.addProperty("error_code", code);
+        err.addProperty("error", message);
+        return err;
     }
 }
