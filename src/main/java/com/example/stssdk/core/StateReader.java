@@ -252,6 +252,12 @@ public final class StateReader {
         root.addProperty("turn", inCombat ? GameActionManager.turn : 0);
         root.addProperty("proceed_available", isProceedVisible());
         root.addProperty("cancel_available", isCancelVisible());
+        root.addProperty("has_ruby_key", Settings.hasRubyKey);
+        root.addProperty("has_emerald_key", Settings.hasEmeraldKey);
+        root.addProperty("has_sapphire_key", Settings.hasSapphireKey);
+        root.addProperty("in_burning_elite", AbstractDungeon.currMapNode != null && AbstractDungeon.currMapNode.hasEmeraldKey);
+        root.addProperty("purge_cost", ShopScreen.actualPurgeCost);
+        root.addProperty("boss_encounter", AbstractDungeon.bossKey != null ? AbstractDungeon.bossKey : "");
 
         // 玩家信息（同时在顶层保留旧版 hp/maxHp/energy 字段兼容老调用方）
         int currentEnergy = EnergyPanel.totalCount;

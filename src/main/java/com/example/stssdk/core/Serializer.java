@@ -94,6 +94,7 @@ public final class Serializer {
         obj.addProperty("ethereal", c.isEthereal);
         obj.addProperty("retain", c.retain || c.selfRetain);
         obj.addProperty("innate", c.isInnate);
+        obj.addProperty("is_strike", c.hasTag(AbstractCard.CardTags.STRIKE));
 
         boolean requiresTarget = c.target == AbstractCard.CardTarget.ENEMY
                 || c.target == AbstractCard.CardTarget.SELF_AND_ENEMY;
@@ -275,6 +276,16 @@ public final class Serializer {
                 obj.addProperty("is_multi_dmg", isMultiDmg);
                 obj.addProperty("move_id", m.nextMove);
 
+                JsonArray moveHist = new JsonArray();
+                if (m.moveHistory != null) {
+                    for (Byte mv : m.moveHistory) {
+                        if (mv != null) {
+                            moveHist.add(mv.intValue());
+                        }
+                    }
+                }
+                obj.add("move_history", moveHist);
+
                 obj.add("powers", powersToJson(m.powers));
                 obj.addProperty("x", m.drawX);
                 obj.addProperty("y", m.drawY);
@@ -311,6 +322,7 @@ public final class Serializer {
                 nObj.addProperty("x", n.x);
                 nObj.addProperty("y", n.y);
                 nObj.addProperty("symbol", n.getRoomSymbol(true));
+                nObj.addProperty("has_emerald_key", n.hasEmeraldKey);
                 nextNodes.add(nObj);
             }
             bossAvailable = isBossNodeAvailable();
@@ -329,6 +341,7 @@ public final class Serializer {
                     nodeJson.addProperty("y", node.y);
                     nodeJson.addProperty("symbol", node.getRoomSymbol(true));
                     nodeJson.addProperty("taken", node.taken);
+                    nodeJson.addProperty("has_emerald_key", node.hasEmeraldKey);
                     JsonArray children = new JsonArray();
                     for (MapEdge edge : node.getEdges()) {
                         if (edge != null) {
